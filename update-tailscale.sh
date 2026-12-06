@@ -732,8 +732,14 @@ invoke_modify_script() {
         else
             log "WARNING" "gl_tailscale script not found in /rom, proceeding with existing script"
         fi
-        # Search for param="--advertise-routes=$routes" and add --stateful-filtering=false 
-        sed -i 's|param="--advertise-routes=$routes"|param="--advertise-routes=$routes --stateful-filtering=false"|g' /usr/bin/gl_tailscale
+        # Add the flag to the advertise-routes parameter even if the firmware has other arguments.
+        sed -i '/^[[:space:]]*param[[:space:]]*=.*--advertise-routes=\$routes/ { /--stateful-filtering=false/! s/"[[:space:]]*$/ --stateful-filtering=false"/; }' /usr/bin/gl_tailscale
+        if grep -q '^[[:space:]]*param[[:space:]]*=.*--advertise-routes=\$routes.*--stateful-filtering=false' /usr/bin/gl_tailscale; then
+            log "SUCCESS" "Stateful filtering disabled in gl_tailscale"
+        else
+            log "ERROR" "Could not add --stateful-filtering=false to the advertise-routes parameter in gl_tailscale"
+            log "INFO" "Check /usr/bin/gl_tailscale and add the flag manually if exit-node behavior requires it"
+        fi
 
         # Use the pre-collected user preference for SSH
         if [ "$USER_WANTS_SSH" != "${USER_WANTS_SSH#[y]}" ]; then
@@ -763,7 +769,7 @@ invoke_modify_script() {
             uci commit tailscale
         fi
 
-        log "SUCCESS" "gl_tailscale script modified successfully"
+        log "INFO" "Finished applying gl_tailscale modifications; review any warnings above"
     else
         log "INFO" "Not a GL.iNet router or gl_tailscale script not found, skipping GL-specific modifications"
     fi
