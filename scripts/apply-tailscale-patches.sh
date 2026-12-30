@@ -105,8 +105,8 @@ apply_one() {
     # Tolerated: tailscale has adopted the change itself. Requires the reversal notice
     # *and* not a single failed hunk -- a mix of the two means the patch is half-stale
     # and must be looked at, not skipped.
-    if printf '%s\n' "$out" | grep -q 'Reversed (or previously applied) patch detected' &&
-        ! printf '%s\n' "$out" | grep -q 'FAILED'; then
+    if grep -q 'Reversed (or previously applied) patch detected' <<< "$out" &&
+        ! grep -q 'FAILED' <<< "$out"; then
         warn "already applied upstream, skipping: $name (retire it -- see patches/README.md)"
         return 0
     fi
