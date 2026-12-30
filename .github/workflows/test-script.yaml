@@ -175,31 +175,49 @@ jobs:
           [ -z "$BACKUP_PATH" ] || fail "BACKUP_PATH must be cleared when the backup fails"
           echo "OK: a failing backup aborts and clears BACKUP_PATH"
 
-          # --- /etc/sysupgrade.conf handling -------------------------------
+          # --- /etc/sysupgrade.conf cleanup --------------------------------
           IS_GLINET=1
-          USER_WANTS_PERSISTENCE="y"
-          eval "$(sed -n '/^upgrade_persistance() {/,/^}/p' "$SCRIPT")"
+          SKIP_CONFIG=0
+          eval "$(sed -n '/^cleanup_sysupgrade_conf() {/,/^}/p' "$SCRIPT")"
 
-          # 5) a stale backup entry is dropped even when no new backup exists
-          BACKUP_PATH=""
-          printf '%s\n' "/root/tailscale_config_backup/.tar.gz" > /etc/sysupgrade.conf
-          upgrade_persistance
-          if grep -q "tailscale_config_backup" /etc/sysupgrade.conf; then
-              fail "stale backup entry was not removed from /etc/sysupgrade.conf"
-          fi
-          echo "OK: stale backup entry is removed without a new backup"
+          plant_sysupgrade_conf() {
+              printf '%s\n' "# my files" "/etc/dropbear" \
+                  "/root/tailscale_config_backup/.tar.gz" \
+                  "/root/tailscale_config_backup/2026-01-01_00-00-00.tar.gz" \
+                  "/usr/sbin/tailscale" "/usr/sbin/tailscaled" "/etc/config/tailscale" \
+                  "/usr/bin/gl_tailscale" "/usr/bin/gl_tailscale_custom" \
+                  "/usr/sbin/tailscale-ui" > /etc/sysupgrade.conf
+          }
+          conf_is() {
+              printf '%s\n' "$@" | cmp -s - /etc/sysupgrade.conf
+          }
 
-          # 6) a fresh backup replaces the previous entry
-          reset_state
-          printf '%s\n' "config settings 'settings'" > /etc/config/tailscale
-          backup || fail "backup returned non-zero while preparing the persistence test"
-          printf '%s\n' "/root/tailscale_config_backup/old.tar.gz" > /etc/sysupgrade.conf
-          upgrade_persistance
-          grep -qxF "$BACKUP_PATH" /etc/sysupgrade.conf \
-              || fail "the new backup path is missing from /etc/sysupgrade.conf"
-          [ "$(grep -c "tailscale_config_backup" /etc/sysupgrade.conf)" -eq 1 ] \
-              || fail "/etc/sysupgrade.conf holds more than one backup entry"
-          echo "OK: a fresh backup replaces the previous entry"
+          # 5) entries of earlier versions are removed, entries of the user stay
+          plant_sysupgrade_conf
+          cleanup_sysupgrade_conf
+          conf_is "# my files" "/etc/dropbear" "/usr/bin/gl_tailscale_custom" "/usr/sbin/tailscale-ui" \
+              || fail "unexpected /etc/sysupgrade.conf: $(cat /etc/sysupgrade.conf)"
+          echo "OK: old entries are removed from /etc/sysupgrade.conf"
+
+          # 6) with --skip-config the user maintains gl_tailscale, keep the entry
+          SKIP_CONFIG=1
+          plant_sysupgrade_conf
+          cleanup_sysupgrade_conf
+          conf_is "# my files" "/etc/dropbear" "/usr/bin/gl_tailscale" "/usr/bin/gl_tailscale_custom" "/usr/sbin/tailscale-ui" \
+              || fail "--skip-config: unexpected /etc/sysupgrade.conf: $(cat /etc/sysupgrade.conf)"
+          SKIP_CONFIG=0
+          echo "OK: --skip-config keeps the gl_tailscale entry"
+
+          # 7) the file is never created, and plain OpenWrt is left alone
+          rm -f /etc/sysupgrade.conf
+          cleanup_sysupgrade_conf
+          [ ! -e /etc/sysupgrade.conf ] || fail "/etc/sysupgrade.conf was created"
+          IS_GLINET=0
+          plant_sysupgrade_conf
+          cp /etc/sysupgrade.conf /tmp/sysupgrade.expected
+          cleanup_sysupgrade_conf
+          cmp -s /etc/sysupgrade.conf /tmp/sysupgrade.expected || fail "/etc/sysupgrade.conf was modified on plain OpenWrt"
+          echo "OK: a missing file and plain OpenWrt are left alone"
 
           echo "All backup regression tests passed"
           EOF
@@ -210,6 +228,206 @@ jobs:
             -v "$PWD/update-tailscale.sh:/src/update-tailscale.sh:ro" \
             -v "$RUNNER_TEMP/test_backup.sh:/src/test_backup.sh:ro" \
             -w /src alpine:3.20 sh /src/test_backup.sh
+
+  exit-node-tests:
+    name: Exit Node Regression Tests
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - name: Write exit node regression test
+        run: |
+          cat > "$RUNNER_TEMP/test_exit_node.sh" << 'EOF'
+          #!/bin/sh
+          # Exit node regression tests, issue #92. Runs inside a throwaway container, so
+          # /etc, /usr and /rom can be written for real. The fixtures are shortened from
+          # the GL.iNet firmware 4.8.5.
+          set -eu
+
+          SCRIPT=${SCRIPT:-/src/update-tailscale.sh}
+          CALLS=/tmp/calls.log
+
+          log() { echo "$1 $2" >> /tmp/log; }
+          eval "$(sed -n '/^TS_[A-Z_]*=/p' "$SCRIPT")"
+          for func in fix_init_cleanup enable_exit_node_nat restore_glinet_scripts; do
+              eval "$(sed -n "/^${func}() {/,/^}/p" "$SCRIPT")"
+          done
+
+          fail() { echo "FAIL: $1" >&2; exit 1; }
+
+          # uci stub: one file per option, enough for get, set, delete and commit
+          cat > /usr/bin/uci << 'STUB'
+          #!/bin/sh
+          [ "$1" = "-q" ] && shift
+          mkdir -p /tmp/uci
+          case "$1" in
+          get) cat "/tmp/uci/$2" 2>/dev/null ;;
+          set) printf '%s\n' "${2#*=}" > "/tmp/uci/${2%%=*}" ;;
+          delete) rm "/tmp/uci/$2" 2>/dev/null ;;
+          commit) : ;;
+          esac
+          STUB
+          printf '%s\n' '#!/bin/sh' 'echo "tailscaled $*" >> /tmp/calls.log' > /usr/sbin/tailscaled
+          printf '%s\n' '#!/bin/sh' '[ -e /tmp/daemon-running ]' > /usr/bin/pidof
+          chmod +x /usr/bin/uci /usr/sbin/tailscaled
+          rm -f /bin/pidof
+          chmod +x /usr/bin/pidof
+
+          reset_state() {
+              rm -rf /tmp/uci /tmp/log "$CALLS" /tmp/daemon-running /rom
+              mkdir -p /etc/init.d /rom/etc/init.d /usr/bin
+              : > "$CALLS"
+              cat > /rom/etc/init.d/tailscale << 'FIXTURE'
+          start_service() {
+            config_load tailscale
+
+            /usr/sbin/tailscaled --cleanup 2>/dev/null
+
+            config_get enabled "settings" enabled 0
+          }
+
+          stop_service() {
+            /usr/sbin/tailscaled --cleanup
+          }
+          FIXTURE
+              cat > /rom/etc/firewall.tailscale.sh << 'FIXTURE'
+          #!/bin/sh
+          TS_ZONE=tailscale0
+
+          restart()
+          {
+              need_reload=0
+
+              enabled=$(uci -q get tailscale.settings.enabled)
+
+              uci commit firewall
+              [ $need_reload != 0 ] && /etc/init.d/firewall reload
+          }
+
+          restart
+          FIXTURE
+              printf '%s\n' '#!/bin/sh' 'echo "firewall $1" >> /tmp/calls.log' > /etc/init.d/firewall
+              echo '#!/bin/sh' > /usr/bin/gl_tailscale
+              chmod +x /etc/init.d/firewall /rom/etc/firewall.tailscale.sh /rom/etc/init.d/tailscale
+              cp /rom/etc/init.d/tailscale /etc/init.d/tailscale
+              cp /rom/etc/firewall.tailscale.sh /etc/firewall.tailscale.sh
+              uci set tailscale.settings.enabled=1
+              IS_GLINET=1
+              SKIP_CONFIG=0
+              USER_WANTS_NAT="y"
+          }
+
+          run_init() {
+              # run_init <start|stop>: executes the function from the installed script
+              : > "$CALLS"
+              (
+                  config_load() { :; }
+                  config_get() { :; }
+                  . /etc/init.d/tailscale
+                  "$1_service"
+              )
+          }
+
+          unchanged() {
+              cmp -s "/rom$1" "$1" || fail "$2: $1 was modified"
+          }
+
+          # 1) the cleanup is skipped only while the daemon is running
+          reset_state
+          fix_init_cleanup
+          run_init start
+          grep -q -- '--cleanup' "$CALLS" || fail "start without a daemon must run the cleanup"
+          touch /tmp/daemon-running
+          run_init start
+          [ ! -s "$CALLS" ] || fail "start must not run the cleanup on a running daemon"
+          run_init stop
+          grep -q -- '--cleanup' "$CALLS" || fail "stop must still run the cleanup"
+          [ -x /etc/init.d/tailscale ] || fail "the init script is no longer executable"
+          echo "OK: cleanup is skipped only when starting over a running daemon"
+
+          # 2) running the updater twice changes nothing
+          cp /etc/init.d/tailscale /tmp/once
+          fix_init_cleanup
+          cmp -s /tmp/once /etc/init.d/tailscale || fail "the init fix is not idempotent"
+          echo "OK: init fix is idempotent"
+
+          # 3) NAT is applied, survives a recreated zone and can be switched off
+          reset_state
+          enable_exit_node_nat
+          sh /etc/firewall.tailscale.sh
+          [ "$(uci get firewall.tailscale0.masq)" = 1 ] || fail "masq is not set on the zone"
+          grep -q 'firewall reload' "$CALLS" || fail "the firewall was not reloaded"
+          : > "$CALLS"
+          sh /etc/firewall.tailscale.sh || true
+          [ ! -s "$CALLS" ] || fail "the firewall is reloaded without a change"
+          uci delete firewall.tailscale0.masq
+          sh /etc/firewall.tailscale.sh
+          [ "$(uci get firewall.tailscale0.masq)" = 1 ] || fail "masq is lost when the zone is recreated"
+          cp /etc/firewall.tailscale.sh /tmp/once
+          enable_exit_node_nat
+          cmp -s /tmp/once /etc/firewall.tailscale.sh || fail "the NAT patch is not idempotent"
+          uci set tailscale.settings.masq=0
+          sh /etc/firewall.tailscale.sh
+          [ "$(uci get firewall.tailscale0.masq)" = 0 ] || fail "masq cannot be switched off"
+          echo "OK: NAT is applied, kept and can be switched off"
+
+          # 4) nothing happens without consent, with --skip-config or on other devices
+          for case in declined skip other; do
+              reset_state
+              case "$case" in
+              declined) USER_WANTS_NAT="n" ;;
+              skip) SKIP_CONFIG=1 ;;
+              other) IS_GLINET=0 ;;
+              esac
+              [ "$case" = declined ] || fix_init_cleanup > /dev/null
+              enable_exit_node_nat > /dev/null
+              unchanged /etc/init.d/tailscale "$case"
+              unchanged /etc/firewall.tailscale.sh "$case"
+              [ ! -e /tmp/uci/tailscale.settings.masq ] || fail "$case: masq was set"
+          done
+          echo "OK: declined, --skip-config and other devices stay unchanged"
+
+          # 5) firmware with its own masq option only gets the option set
+          reset_state
+          echo 'masq=$(uci -q get tailscale.settings.masq)' >> /usr/bin/gl_tailscale
+          enable_exit_node_nat
+          unchanged /etc/firewall.tailscale.sh "native masq"
+          [ "$(uci get tailscale.settings.masq)" = 1 ] || fail "native masq option was not set"
+          echo "OK: native masq option is used"
+
+          # 6) an unknown firewall script is reported and left alone
+          reset_state
+          echo '#!/bin/sh' > /etc/firewall.tailscale.sh
+          enable_exit_node_nat
+          grep -q '^ERROR' /tmp/log || fail "unknown firewall script was not reported"
+          [ ! -e /tmp/uci/tailscale.settings.masq ] || fail "masq was set although the patch failed"
+          echo "OK: unknown firewall script is reported"
+
+          # 7) restore reverts everything, but keeps a masq option set by the user
+          reset_state
+          fix_init_cleanup
+          enable_exit_node_nat
+          sh /etc/firewall.tailscale.sh
+          restore_glinet_scripts
+          unchanged /etc/init.d/tailscale restore
+          unchanged /etc/firewall.tailscale.sh restore
+          [ -z "$(ls /tmp/uci | grep masq)" ] || fail "restore left masq options behind"
+          uci set tailscale.settings.masq=1
+          enable_exit_node_nat
+          restore_glinet_scripts
+          [ "$(uci get tailscale.settings.masq)" = 1 ] || fail "restore removed the user's own masq option"
+          echo "OK: restore reverts only our own changes"
+
+          echo "All exit node regression tests passed"
+          EOF
+
+      - name: Run exit node regression tests in an isolated container
+        run: |
+          docker run --rm \
+            -v "$PWD/update-tailscale.sh:/src/update-tailscale.sh:ro" \
+            -v "$RUNNER_TEMP/test_exit_node.sh:/src/test_exit_node.sh:ro" \
+            -w /src alpine:3.20 sh /src/test_exit_node.sh
 
   glkvm-tests:
     name: GL.iNet KVM Regression Tests
@@ -237,7 +455,7 @@ jobs:
 
           eval "$(sed -n '/^GLKVM_[A-Z_]*=/p' "$SCRIPT")"
           for func in detect_platform backup cleanup_stale_binaries \
-              install_tailscale install_tiny_tailscale upgrade_persistance \
+              install_tailscale install_tiny_tailscale cleanup_sysupgrade_conf \
               start_tailscale stop_tailscale; do
               eval "$(sed -n "/^${func}() {/,/^}/p" "$SCRIPT")"
           done
@@ -264,7 +482,6 @@ jobs:
               GLKVM_VERSION=""
               TAILSCALE_BIN_DIR="/usr/sbin"
               BACKUP_PATH=""
-              USER_WANTS_PERSISTENCE=""
               TINY_ARCH="arm64"
               TAILSCALE_SUBDIR_IN_TAR=""
           }
@@ -646,31 +863,29 @@ jobs:
           echo "OK: backup - works with IS_GLKVM unset"
 
           # ==============================================================================
-          # upgrade_persistance
+          # cleanup_sysupgrade_conf
           # ==============================================================================
 
           # 27) KVM: /etc/sysupgrade.conf is never created
           reset_state
           IS_GLINET=0
           IS_GLKVM=1
-          USER_WANTS_PERSISTENCE="y"
           BACKUP_PATH="/root/tailscale_config_backup/test.tar.gz"
-          upgrade_persistance || fail "upgrade_persistance returned non-zero on a KVM"
+          cleanup_sysupgrade_conf || fail "cleanup_sysupgrade_conf returned non-zero on a KVM"
           [ ! -e /etc/sysupgrade.conf ] || fail "/etc/sysupgrade.conf was created on a KVM"
-          echo "OK: upgrade_persistance - no /etc/sysupgrade.conf on a KVM"
+          echo "OK: cleanup_sysupgrade_conf - no /etc/sysupgrade.conf on a KVM"
 
           # 28) KVM: an existing /etc/sysupgrade.conf stays byte-identical
           reset_state
           IS_GLINET=0
           IS_GLKVM=1
-          USER_WANTS_PERSISTENCE="y"
           BACKUP_PATH="/root/tailscale_config_backup/test.tar.gz"
           printf '%s\n' "/etc/dropbear" "/root/tailscale_config_backup/old.tar.gz" > /etc/sysupgrade.conf
           cp /etc/sysupgrade.conf /tmp/sysupgrade.expected
-          upgrade_persistance || fail "upgrade_persistance returned non-zero on a KVM"
+          cleanup_sysupgrade_conf || fail "cleanup_sysupgrade_conf returned non-zero on a KVM"
           cmp -s /etc/sysupgrade.conf /tmp/sysupgrade.expected \
               || fail "/etc/sysupgrade.conf was modified on a KVM"
-          echo "OK: upgrade_persistance - an existing /etc/sysupgrade.conf is left alone on a KVM"
+          echo "OK: cleanup_sysupgrade_conf - an existing /etc/sysupgrade.conf is left alone on a KVM"
 
           echo "All GL.iNet KVM regression tests passed"
           EOF
@@ -1121,13 +1336,16 @@ jobs:
             "cleanup_stale_binaries"
             "install_tailscale"
             "install_tiny_tailscale"
-            "upgrade_persistance"
+            "cleanup_sysupgrade_conf"
             "restore"
             "invoke_outro"
             "invoke_help"
             "invoke_update"
             "is_valid_script"
             "invoke_modify_script"
+            "fix_init_cleanup"
+            "enable_exit_node_nat"
+            "restore_glinet_scripts"
             "restart_tailscale"
             "start_tailscale"
             "stop_tailscale"

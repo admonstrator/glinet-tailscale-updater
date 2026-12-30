@@ -4,7 +4,7 @@
 # Description: This script updates tailscale on GL.iNet routers
 # Thread: https://forum.gl-inet.com/t/how-to-update-tailscale-on-arm64/37582
 # Author: Admon
-SCRIPT_VERSION="2026.12.01.02"
+SCRIPT_VERSION="2026.12.30.01"
 SCRIPT_NAME="update-tailscale.sh"
 UPDATE_URL="https://app.gl-i.net/tailscale"
 TAILSCALE_TINY_URL="https://app.gl-i.net/tailscale/releases/latest"
@@ -25,11 +25,12 @@ SELECT_RELEASE=0
 SHOW_LOG=0
 TESTING=0
 ENABLE_SSH=0
+ENABLE_NAT=0
 SKIP_CONFIG=0
 
 # Runtime Variables
 USER_WANTS_SSH=""
-USER_WANTS_PERSISTENCE=""
+USER_WANTS_NAT=""
 BACKUP_PATH=""
 IS_GLINET=0
 IS_GLKVM=0
@@ -62,6 +63,10 @@ GLKVM_INIT_SCRIPT="/etc/init.d/S99tailscale"
 GLKVM_CONFIG_FILE="/etc/kvmd/user/tailscale.json"
 GLKVM_STATE_DIR="/etc/kvmd/user/tailscale"
 GLKVM_DEFAULT_BIN_DIR="/usr/bin"
+
+# Constants - GL.iNet router service files (issue #92)
+TS_INIT_SCRIPT="/etc/init.d/tailscale"
+TS_FIREWALL_SCRIPT="/etc/firewall.tailscale.sh"
 
 # ==============================================================================
 # Helper Functions
@@ -248,21 +253,21 @@ preflight_check() {
     PREFLIGHT=0
     TINY_ARCH=""
 
-    log "INFO" "Checking if prerequisites are met"
+    log "INFO" "Checking the prerequisites"
     if [ "$IS_GLINET" -eq 1 ] && [ "${FIRMWARE_VERSION}" -lt 4 ]; then
-        log "ERROR" "This script only works on GL.iNet firmware version 4 or higher."
+        log "ERROR" "This script needs GL.iNet firmware version 4 or higher."
         PREFLIGHT=1
     elif [ "$IS_GLINET" -eq 1 ]; then
         log "SUCCESS" "GL.iNet firmware version: $FIRMWARE_VERSION"
     elif [ "$IS_GLKVM" -eq 1 ]; then
         log "SUCCESS" "GL.iNet KVM detected: model ${GLKVM_MODEL:-unknown}, firmware ${GLKVM_VERSION:-unknown}"
-        log "INFO" "Tailscale binaries are managed in $TAILSCALE_BIN_DIR"
+        log "INFO" "The Tailscale binaries are in $TAILSCALE_BIN_DIR"
         if [ ! -f "$GLKVM_INIT_SCRIPT" ]; then
-            log "ERROR" "$GLKVM_INIT_SCRIPT not found. Tailscale is not managed by this firmware, the script cannot restart it."
+            log "ERROR" "$GLKVM_INIT_SCRIPT not found. This firmware does not manage Tailscale, so the script cannot restart it."
             PREFLIGHT=1
         fi
     else
-        log "SUCCESS" "OpenWrt system detected"
+        log "SUCCESS" "OpenWrt detected"
     fi
     if [ "$ARCH" = "aarch64" ]; then
         TINY_ARCH="arm64"
@@ -287,16 +292,16 @@ preflight_check() {
                 ;;
         esac
     else
-        log "ERROR" "This script only works on arm64, armv7, x86_64, mips and mipsle"
+        log "ERROR" "This script only supports arm64, armv7, x86_64, mips and mipsle"
         PREFLIGHT=1
     fi
     if [ "$AVAILABLE_SPACE" -lt 15 ]; then
-        log "ERROR" "Not enough space available. Please free up some space and try again."
-        log "ERROR" "The script needs at least 15 MB of free space. Available space: $AVAILABLE_SPACE MB"
-        log "ERROR" "If you want to continue, you can use --ignore-free-space to ignore this check."
+        log "ERROR" "Not enough space. Free up some space and try again."
+        log "ERROR" "The script needs at least 15 MB of free space, but only $AVAILABLE_SPACE MB is available."
+        log "ERROR" "To skip this check, use --ignore-free-space."
         if [ "$IGNORE_FREE_SPACE" -eq 1 ]; then
-            log "WARNING" "--ignore-free-space flag is used. Continuing without enough space"
-            log "WARNING" "Current available space: $AVAILABLE_SPACE MB"
+            log "WARNING" "Continuing without enough space because of --ignore-free-space"
+            log "WARNING" "Available space: $AVAILABLE_SPACE MB"
         else
             PREFLIGHT=1
         fi
@@ -309,15 +314,15 @@ preflight_check() {
     elif command -v wget >/dev/null; then
         log "SUCCESS" "wget is installed."
     else
-        log "ERROR" "Neither curl nor wget is installed. Exiting"
+        log "ERROR" "The script needs curl or wget, but neither is installed."
         PREFLIGHT=1
     fi
 
     if [ "$PREFLIGHT" -eq "1" ]; then
-        log "ERROR" "Prerequisites are not met. Exiting"
+        log "ERROR" "Your device does not meet the prerequisites. Exiting"
         exit 1
     else
-        log "SUCCESS" "Prerequisites are met."
+        log "SUCCESS" "Your device meets the prerequisites."
     fi
 }
 
@@ -338,30 +343,30 @@ backup() {
             set -- "$@" "${GLKVM_STATE_DIR#/}"
         fi
         if [ "$#" -eq 0 ]; then
-            log "WARNING" "No tailscale config found in ${GLKVM_CONFIG_FILE%/*}. Skipping backup."
+            log "WARNING" "No Tailscale config found in ${GLKVM_CONFIG_FILE%/*}. Skipping the backup."
             return 0
         fi
     else
         if [ ! -e "/etc/config/tailscale" ]; then
-            log "WARNING" "/etc/config/tailscale not found. Skipping backup."
+            log "WARNING" "/etc/config/tailscale not found. Skipping the backup."
             return 0
         fi
         set -- "etc/config/tailscale"
     fi
 
-    log "INFO" "Creating backup of tailscale config"
+    log "INFO" "Backing up the Tailscale config"
     timestamp=$(date +"%Y-%m-%d_%H-%M-%S")
     backup_dir="/root/tailscale_config_backup"
     BACKUP_PATH="$backup_dir/$timestamp.tar.gz"
 
     if ! mkdir -p "$backup_dir"; then
-        log "ERROR" "Could not create tailscale backup directory: $backup_dir"
+        log "ERROR" "Could not create the backup directory: $backup_dir"
         BACKUP_PATH=""
         return 1
     fi
 
     if ! tar czf "$BACKUP_PATH" -C "/" "$@"; then
-        log "ERROR" "Could not create tailscale config backup. Aborting update."
+        log "ERROR" "Could not back up the Tailscale config. Cancelling the update."
         rm -f "$BACKUP_PATH"
         BACKUP_PATH=""
         return 1
@@ -369,9 +374,9 @@ backup() {
 
     log "SUCCESS" "Backup created: $BACKUP_PATH"
     if [ "${IS_GLKVM:-0}" -eq 1 ]; then
-        log "INFO" "The binaries will not be backed up. Use --select-release to install a specific tailscale version."
+        log "INFO" "The backup does not include the binaries. Use --select-release to install a specific Tailscale version."
     else
-        log "INFO" "The binaries will not be backed up, you can restore them by using the --restore flag."
+        log "INFO" "The backup does not include the binaries. Use --restore to get the firmware's own back."
     fi
     return 0
 }
@@ -405,19 +410,19 @@ select_tiny_variant() {
         free_mb=${free_mb:-0}
         if [ "$free_mb" -ge "$NOUPX_MIN_FREE_MB" ]; then
             TINY_VARIANT="noupx"
-            log "INFO" "--no-upx flag is used. Installing the uncompressed tiny build"
+            log "INFO" "Installing the uncompressed tiny build because of --no-upx"
         elif [ "$IGNORE_FREE_SPACE" -eq 1 ]; then
             TINY_VARIANT="noupx"
-            log "WARNING" "--ignore-free-space flag is used. Trying the uncompressed tiny build with only $free_mb MB free"
+            log "WARNING" "Trying the uncompressed tiny build with only $free_mb MB free because of --ignore-free-space"
         else
-            log "WARNING" "The uncompressed tiny build needs about $NOUPX_MIN_FREE_MB MB free space in $TAILSCALE_BIN_DIR, available: $free_mb MB"
+            log "WARNING" "The uncompressed tiny build needs about $NOUPX_MIN_FREE_MB MB in $TAILSCALE_BIN_DIR, but only $free_mb MB is free"
             log "WARNING" "Falling back to the UPX compressed tiny build"
         fi
     else
         mem_mb=$(mem_total_mb)
         if [ -n "$mem_mb" ] && [ "$mem_mb" -lt "$LOW_RAM_MB" ]; then
             log "INFO" "This device has only $mem_mb MB RAM. The UPX compressed build unpacks itself into RAM on every start."
-            log "INFO" "With about $NOUPX_MIN_FREE_MB MB free space, --no-upx installs the uncompressed build and saves RAM."
+            log "INFO" "If you have about $NOUPX_MIN_FREE_MB MB of free space, use --no-upx to save RAM."
         fi
     fi
     set_tiny_asset
@@ -428,10 +433,10 @@ get_latest_tailscale_version_tiny() {
     # This is the default behavior
     local installed_variant
     select_tiny_variant
-    log "INFO" "Detecting latest tiny tailscale version"
+    log "INFO" "Looking for the latest tiny Tailscale version"
     TAILSCALE_VERSION_NEW=$(http_get "$TAILSCALE_TINY_URL/version.txt")
     if [ -z "$TAILSCALE_VERSION_NEW" ]; then
-        log "ERROR" "Could not get latest tailscale version. Please check your internet connection."
+        log "ERROR" "Could not find the latest Tailscale version. Check your internet connection."
         exit 1
     fi
     TAILSCALE_VERSION_OLD="$("$(tailscale_bin tailscale)" --version | head -1)"
@@ -444,26 +449,25 @@ get_latest_tailscale_version_tiny() {
             installed_variant="noupx"
         fi
         if [ "$installed_variant" = "$TINY_VARIANT" ]; then
-            log "SUCCESS" "You already on the latest version: $TAILSCALE_VERSION_OLD"
-            log "INFO" "You can force reinstall with the --force-upgrade flag."
-            log "INFO" "If you encounter issues while using the tiny version, please use the normal version."
-            log "INFO" "You can do this by using the --no-tiny flag."
-            log "INFO" "Make sure to have enough space available. The normal version needs at least 50 MB."
+            log "SUCCESS" "You are already on the latest version: $TAILSCALE_VERSION_OLD"
+            log "INFO" "To reinstall it, use --force-upgrade."
+            log "INFO" "If the tiny version causes problems, try the full version with --no-tiny."
+            log "INFO" "The full version needs at least 50 MB of free space."
             exit 0
         fi
         if [ "$TINY_VARIANT" = "noupx" ]; then
-            log "INFO" "Version $TAILSCALE_VERSION_OLD is installed as UPX compressed build. Switching to the uncompressed build"
+            log "INFO" "The UPX compressed build of $TAILSCALE_VERSION_OLD is installed. Switching to the uncompressed build"
         else
-            log "INFO" "Version $TAILSCALE_VERSION_OLD is installed as uncompressed build. Switching to the UPX compressed build"
+            log "INFO" "The uncompressed build of $TAILSCALE_VERSION_OLD is installed. Switching to the UPX compressed build"
         fi
     elif [ "$TAILSCALE_VERSION_NEW" = "$TAILSCALE_VERSION_OLD" ] && [ "$FORCE_UPGRADE" -eq 1 ]; then
-        log "WARNING" "--force-upgrade flag is used. Continuing with reinstallation"
+        log "WARNING" "Reinstalling because of --force-upgrade"
     fi
-    log "INFO" "The latest tailscale version is: $TAILSCALE_VERSION_NEW"
-    log "INFO" "Downloading latest tailscale version"
+    log "INFO" "The latest Tailscale version is $TAILSCALE_VERSION_NEW"
+    log "INFO" "Downloading Tailscale"
     if ! http_download "$TAILSCALE_TINY_URL/$TINY_ASSET" "$TINY_DOWNLOAD_PATH" && [ "$TINY_VARIANT" = "noupx" ]; then
         # Releases built before issue #95 have no uncompressed asset
-        log "WARNING" "Could not download the uncompressed tiny build. Older releases do not provide it, or the flash ran full."
+        log "WARNING" "Could not download the uncompressed tiny build. Older releases do not provide it, or the flash is full."
         log "WARNING" "Falling back to the UPX compressed tiny build"
         TINY_VARIANT="upx"
         set_tiny_asset
@@ -472,7 +476,7 @@ get_latest_tailscale_version_tiny() {
     # Check if download was successful
     if [ ! -s "$TINY_DOWNLOAD_PATH" ]; then
         rm -f "$TINY_DOWNLOAD_PATH"
-        log "ERROR" "Could not download tailscale. Exiting"
+        log "ERROR" "Could not download Tailscale. Exiting"
         log "ERROR" "File not found: $TINY_DOWNLOAD_PATH"
         exit 1
     fi
@@ -484,11 +488,11 @@ get_latest_tailscale_version() {
     fi
     mkdir /tmp/tailscale
     if [ "$NO_DOWNLOAD" -eq 1 ]; then
-        log "INFO" "--no-download flag is used. Skipping download of tailscale"
-        log "INFO" "Please download the tailscale archive manually and place it in /tmp/tailscale.tar.gz"
+        log "INFO" "Skipping the download because of --no-download"
+        log "INFO" "Download the Tailscale archive yourself and save it as /tmp/tailscale.tar.gz"
         TAILSCALE_VERSION_NEW="manually"
     else
-        log "INFO" "Detecting latest official tailscale version on pkgs.tailscale.com"
+        log "INFO" "Looking for the latest official Tailscale version on pkgs.tailscale.com"
         if [ "$ARCH" = "aarch64" ]; then
             TAILSCALE_VERSION_NEW=$(http_get https://pkgs.tailscale.com/stable/ | grep -o 'tailscale_[0-9]*\.[0-9]*\.[0-9]*_arm64\.tgz' | head -n 1)
         elif [ "$ARCH" = "armv7l" ]; then
@@ -507,36 +511,36 @@ get_latest_tailscale_version() {
             esac
         fi
         if [ -z "$TAILSCALE_VERSION_NEW" ]; then
-            log "ERROR" "Could not get latest tailscale version. Please check your internet connection."
+            log "ERROR" "Could not find the latest Tailscale version. Check your internet connection."
             exit 1
         fi
         TAILSCALE_VERSION_OLD="$("$(tailscale_bin tailscale)" --version | head -1)"
         if [ "$TAILSCALE_VERSION_NEW" = "$TAILSCALE_VERSION_OLD" ] && [ "$FORCE_UPGRADE" -eq 0 ]; then
-            log "SUCCESS" "You already have the latest version."
+            log "SUCCESS" "You are already on the latest version."
             exit 0
         elif [ "$TAILSCALE_VERSION_NEW" = "$TAILSCALE_VERSION_OLD" ] && [ "$FORCE_UPGRADE" -eq 1 ]; then
-            log "WARNING" "--force-upgrade flag is used. Continuing with reinstallation"
+            log "WARNING" "Reinstalling because of --force-upgrade"
         fi
-        log "INFO" "The latest tailscale version is: $TAILSCALE_VERSION_NEW"
-        log "INFO" "Downloading latest tailscale version"
+        log "INFO" "The latest Tailscale version is $TAILSCALE_VERSION_NEW"
+        log "INFO" "Downloading Tailscale"
         http_download "https://pkgs.tailscale.com/stable/$TAILSCALE_VERSION_NEW" /tmp/tailscale.tar.gz
         # Check if download was successful
     fi
     if [ ! -f "/tmp/tailscale.tar.gz" ]; then
-        log "ERROR" "Could not download tailscale. Exiting"
+        log "ERROR" "Could not download Tailscale. Exiting"
         log "ERROR" "File not found: /tmp/tailscale.tar.gz"
         exit 1
     fi
 
-    log "INFO" "Finding tailscale binaries in archive"
+    log "INFO" "Looking for the Tailscale binaries in the archive"
     TAILSCALE_SUBDIR_IN_TAR=$(tar tzf /tmp/tailscale.tar.gz | grep /$ | head -n 1)
     TAILSCALE_SUBDIR_IN_TAR=${TAILSCALE_SUBDIR_IN_TAR%/}
     if [ -z "$TAILSCALE_SUBDIR_IN_TAR" ]; then
-        log "ERROR" "Could not find tailscale binaries in archive. Exiting"
+        log "ERROR" "The archive does not contain the Tailscale binaries. Exiting"
         exit 1
     fi
-    log "SUCCESS" "Found tailscale binaries in: $TAILSCALE_SUBDIR_IN_TAR"
-    log "INFO" "Extracting tailscale"
+    log "SUCCESS" "Found the Tailscale binaries in $TAILSCALE_SUBDIR_IN_TAR"
+    log "INFO" "Extracting Tailscale"
     tar xzf /tmp/tailscale.tar.gz -C /tmp/tailscale
 
     # Removing archive
@@ -568,11 +572,11 @@ check_space_for_full_binaries() {
         return 0
     fi
     if [ "$IGNORE_FREE_SPACE" -eq 1 ]; then
-        log "WARNING" "--ignore-free-space flag is used. Full binaries need $((needed_kb / 1024)) MB, only $((free_kb / 1024)) MB available"
+        log "WARNING" "Continuing because of --ignore-free-space. The full binaries need $((needed_kb / 1024)) MB, but only $((free_kb / 1024)) MB is available"
         return 0
     fi
     log "ERROR" "Not enough space for the full binaries: $((needed_kb / 1024)) MB needed, $((free_kb / 1024)) MB available in $TAILSCALE_BIN_DIR"
-    log "ERROR" "Use the tiny version (run the script without --no-tiny) or free up some space."
+    log "ERROR" "Free up some space, or run the script without --no-tiny to install the tiny version."
     rm -rf /tmp/tailscale
     exit 1
 }
@@ -597,7 +601,7 @@ cleanup_stale_binaries() {
     link_target=$(readlink "/usr/sbin/tailscale" 2>/dev/null)
     case "$link_target" in
     /usr/sbin/tailscaled | tailscaled)
-        log "INFO" "Removing stale tailscale binaries from /usr/sbin left by an earlier run"
+        log "INFO" "Removing old Tailscale binaries that an earlier run left in /usr/sbin"
         rm -f "/usr/sbin/tailscale" "/usr/sbin/tailscaled"
         ;;
     esac
@@ -609,14 +613,14 @@ install_tailscale() {
     stop_tailscale
     cleanup_stale_binaries
     # Moving tailscale to the directory the service starts it from
-    log "INFO" "Moving tailscale to $TAILSCALE_BIN_DIR"
+    log "INFO" "Installing Tailscale in $TAILSCALE_BIN_DIR"
     # Check if tailscale binary is present
     if [ ! -f "/tmp/tailscale/$TAILSCALE_SUBDIR_IN_TAR/tailscale" ]; then
-        log "ERROR" "Tailscale binary not found. Exiting"
+        log "ERROR" "tailscale binary not found. Exiting"
         exit 1
     fi
     if [ ! -f "/tmp/tailscale/$TAILSCALE_SUBDIR_IN_TAR/tailscaled" ]; then
-        log "ERROR" "Tailscaled binary not found. Exiting"
+        log "ERROR" "tailscaled binary not found. Exiting"
         exit 1
     fi
     mv "/tmp/tailscale/$TAILSCALE_SUBDIR_IN_TAR/tailscale" "$TAILSCALE_BIN_DIR/tailscale"
@@ -634,10 +638,10 @@ install_tiny_tailscale() {
     stop_tailscale
     cleanup_stale_binaries
     # Moving tailscale to the directory the service starts it from
-    log "INFO" "Moving tailscale to $TAILSCALE_BIN_DIR"
+    log "INFO" "Installing Tailscale in $TAILSCALE_BIN_DIR"
     # Check if tailscale binary is present
     if [ ! -f "$tiny_file" ]; then
-        log "ERROR" "Tailscaled binary not found. Exiting"
+        log "ERROR" "tailscaled binary not found. Exiting"
         exit 1
     fi
     # /tmp is RAM, so for the UPX build this mv copies onto the flash and
@@ -645,7 +649,7 @@ install_tiny_tailscale() {
     if ! mv "$tiny_file" "$TAILSCALE_BIN_DIR/tailscaled"; then
         rm -f "$tiny_file"
         log "ERROR" "Could not install tailscaled into $TAILSCALE_BIN_DIR (flash full?)"
-        log "ERROR" "Free up some space and run the script again, or run it with --restore to go back to the firmware version"
+        log "ERROR" "Free up some space and run the script again, or use --restore to go back to the firmware version"
         exit 1
     fi
     # Create symlink for tailscale (replaces a separate firmware binary)
@@ -660,62 +664,43 @@ install_tiny_tailscale() {
 }
 
 # ==============================================================================
-# Configuration & Persistence
+# Configuration
 # ==============================================================================
 
-upgrade_persistance() {
-    if [ "$IS_GLINET" -eq 1 ]; then
-        # Use the pre-collected user preference for persistence
-        if [ "$USER_WANTS_PERSISTENCE" != "${USER_WANTS_PERSISTENCE#[y]}" ]; then
-            log "INFO" "Making installation permanent"
-            log "INFO" "Modifying /etc/sysupgrade.conf"
-            # Stale backup entries are dropped even if no new backup was created,
-            # otherwise a broken path from an earlier run stays in the file forever
-            if grep -q "/root/tailscale_config_backup/" /etc/sysupgrade.conf; then
-                sed -i '/\/root\/tailscale_config_backup\//d' /etc/sysupgrade.conf
-            fi
-            if [ -n "$BACKUP_PATH" ] && [ -f "$BACKUP_PATH" ]; then
-                if ! grep -qF "$BACKUP_PATH" /etc/sysupgrade.conf; then
-                    echo "$BACKUP_PATH" >>/etc/sysupgrade.conf
-                fi
-            fi
-            if ! grep -q "/usr/sbin/tailscale" /etc/sysupgrade.conf; then
-                echo "/usr/sbin/tailscale" >>/etc/sysupgrade.conf
-            fi
-            if ! grep -q "/usr/sbin/tailscaled" /etc/sysupgrade.conf; then
-                echo "/usr/sbin/tailscaled" >>/etc/sysupgrade.conf
-            fi
-            if ! grep -q "/etc/config/tailscale" /etc/sysupgrade.conf; then
-                echo "/etc/config/tailscale" >>/etc/sysupgrade.conf
-            fi
-            if ! grep -q "/usr/bin/gl_tailscale" /etc/sysupgrade.conf; then
-                echo "/usr/bin/gl_tailscale" >>/etc/sysupgrade.conf
-            fi
-        fi
-    elif [ "${IS_GLKVM:-0}" -eq 1 ]; then
-        log "INFO" "GL.iNet KVM detected - the update lives in the root filesystem"
-        log "WARNING" "A firmware upgrade may bring back the original tailscale binaries. Re-run this script afterwards."
-    else
-        log "INFO" "OpenWrt detected - installation is already persistent"
-        log "INFO" "No additional steps needed for persistence on OpenWrt"
+cleanup_sysupgrade_conf() {
+    # Earlier versions could add the installation to /etc/sysupgrade.conf to keep
+    # it over firmware upgrades. That put old files into the new firmware, where
+    # they do not match the GL.iNet scripts (issue #92). Only remove the entries
+    # this script has written, everything else in the file belongs to the user.
+    local conf="/etc/sysupgrade.conf"
+    local pattern='^/usr/sbin/tailscaled\{0,1\}$\|^/etc/config/tailscale$\|^/root/tailscale_config_backup/'
+    [ "$IS_GLINET" -eq 1 ] && [ -f "$conf" ] || return 0
+    # With --skip-config the user maintains gl_tailscale, so its entry stays
+    if [ "${SKIP_CONFIG:-0}" -eq 0 ]; then
+        pattern="$pattern"'\|^/usr/bin/gl_tailscale$'
     fi
+    if grep -q "$pattern" "$conf"; then
+        sed -i "\\#$pattern#d" "$conf"
+        log "INFO" "Removed the old Tailscale entries from $conf. This script no longer keeps Tailscale over firmware upgrades"
+    fi
+    return 0
 }
 
 invoke_modify_script() {
     if [ "$IS_GLINET" -eq 1 ] && [ -f "/usr/bin/gl_tailscale" ]; then
         if [ "$SKIP_CONFIG" -eq 1 ]; then
-            log "WARNING" "Skipping automatic modification of gl_tailscale script as requested."
-            log "INFO" "Please manually apply the following changes:"
+            log "WARNING" "Leaving the gl_tailscale script unchanged because of --skip-config"
+            log "INFO" "Make these changes yourself:"
             echo ""
-            echo "1. Edit /usr/bin/gl_tailscale and find the line starting with 'param=\"--advertise-routes=\$routes\"'"
+            echo "1. In /usr/bin/gl_tailscale, find the line that starts with 'param=\"--advertise-routes=\$routes\"'"
             echo "   Change it to: param=\"--advertise-routes=\$routes --stateful-filtering=false\""
             echo ""
             if [ "$USER_WANTS_SSH" != "${USER_WANTS_SSH#[y]}" ]; then
-                echo "2. To enable SSH, run the following commands:"
+                echo "2. To enable SSH, run these commands:"
                 echo "   uci set tailscale.settings.ssh_enabled=1"
                 echo "   uci commit tailscale"
                 echo ""
-                echo "3. Add the following block to /usr/bin/gl_tailscale after the function 'add_guest_policy_route':"
+                echo "3. In /usr/bin/gl_tailscale, add this block after the 'add_guest_policy_route' call:"
                 echo '        ssh_enabled=$(uci -q get tailscale.settings.ssh_enabled)'
                 echo '        if [ "$ssh_enabled" = "1" ]; then'
                 echo '            param="$param --ssh"'
@@ -724,13 +709,13 @@ invoke_modify_script() {
             return 0
         fi
 
-        log "INFO" "Modifying gl_tailscale script to work with the new tailscale version"
+        log "INFO" "Adapting the gl_tailscale script to the new Tailscale version"
         # Restore original gl_tailscale script from rom first
         if [ -f "/rom/usr/bin/gl_tailscale" ]; then
             cp /rom/usr/bin/gl_tailscale /usr/bin/gl_tailscale
-            log "SUCCESS" "gl_tailscale script restored from /rom"
+            log "SUCCESS" "Restored the original gl_tailscale script from /rom"
         else
-            log "WARNING" "gl_tailscale script not found in /rom, proceeding with existing script"
+            log "WARNING" "No gl_tailscale script in /rom. Using the existing one"
         fi
         # Search for param="--advertise-routes=$routes" and add --stateful-filtering=false 
         sed -i 's|param="--advertise-routes=$routes"|param="--advertise-routes=$routes --stateful-filtering=false"|g' /usr/bin/gl_tailscale
@@ -740,9 +725,9 @@ invoke_modify_script() {
             log "INFO" "Enabling Tailscale SSH support"
             # Check if the pattern to insert after exists
             if ! grep -q "add_guest_policy_route" /usr/bin/gl_tailscale; then
-                log "ERROR" "Could not find 'add_guest_policy_route' in gl_tailscale script"
-                log "ERROR" "SSH support cannot be enabled automatically"
-                log "INFO" "You may need to add it manually"
+                log "ERROR" "Could not find 'add_guest_policy_route' in the gl_tailscale script"
+                log "ERROR" "The script cannot enable SSH support for you"
+                log "INFO" "You may have to add it yourself"
             else
                 # Set UCI config value
                 uci set tailscale.settings.ssh_enabled=1
@@ -751,22 +736,121 @@ invoke_modify_script() {
                 sed -i '/add_guest_policy_route/a\\n        ssh_enabled=$(uci -q get tailscale.settings.ssh_enabled)\n        if [ "$ssh_enabled" = "1" ]; then\n            param="$param --ssh"\n        fi' /usr/bin/gl_tailscale
                 # Verify that the snippet was inserted successfully
                 if grep -q "ssh_enabled=\$(uci -q get tailscale.settings.ssh_enabled)" /usr/bin/gl_tailscale; then
-                    log "SUCCESS" "SSH support enabled in gl_tailscale script"
+                    log "SUCCESS" "Added SSH support to the gl_tailscale script"
                 else
-                    log "ERROR" "Failed to insert SSH snippet into gl_tailscale script"
-                    log "INFO" "You may need to add it manually"
+                    log "ERROR" "Could not add SSH support to the gl_tailscale script"
+                    log "INFO" "You may have to add it yourself"
                 fi
             fi
         else
-            log "INFO" "SSH support not enabled"
+            log "INFO" "Tailscale SSH stays off"
             uci set tailscale.settings.ssh_enabled=0
             uci commit tailscale
         fi
 
-        log "SUCCESS" "gl_tailscale script modified successfully"
+        log "SUCCESS" "The gl_tailscale script is ready"
     else
-        log "INFO" "Not a GL.iNet router or gl_tailscale script not found, skipping GL-specific modifications"
+        log "INFO" "No GL.iNet router or no gl_tailscale script found. Skipping the GL.iNet changes"
     fi
+}
+
+fix_init_cleanup() {
+    # Issue #92: the GL.iNet init script runs "tailscaled --cleanup" on every
+    # start, even if the daemon is already running. Newer tailscale versions
+    # remove the address of tailscale0 during the cleanup and the kernel drops
+    # all its routes with it. procd keeps the running daemon, so the routes stay
+    # lost until the next restart. tailscaled cleans up on its own when it
+    # starts, so skipping the call for a running daemon is safe.
+    [ "$IS_GLINET" -eq 1 ] && [ -f "$TS_INIT_SCRIPT" ] || return 0
+    if grep -q 'pidof tailscaled .*tailscaled --cleanup' "$TS_INIT_SCRIPT"; then
+        return 0
+    fi
+    if [ "$SKIP_CONFIG" -eq 1 ]; then
+        log "INFO" "To keep the exit node working after a reboot, change this line in start_service in $TS_INIT_SCRIPT:"
+        echo "   /usr/sbin/tailscaled --cleanup 2>/dev/null"
+        echo "   Change it to: pidof tailscaled >/dev/null || /usr/sbin/tailscaled --cleanup 2>/dev/null"
+        echo ""
+        return 0
+    fi
+    # Only touch start_service, the cleanup in stop_service has to stay
+    sed -i '/^start_service()/,/^}/s#^\( *\)\(/usr/sbin/tailscaled --cleanup.*\)$#\1pidof tailscaled >/dev/null || \2#' "$TS_INIT_SCRIPT"
+    if grep -q 'pidof tailscaled .*tailscaled --cleanup' "$TS_INIT_SCRIPT"; then
+        log "SUCCESS" "Fixed the Tailscale init script. The exit node now keeps working after a reboot"
+    else
+        log "WARNING" "Could not find the cleanup call in $TS_INIT_SCRIPT, so the file was not changed"
+    fi
+    return 0
+}
+
+enable_exit_node_nat() {
+    # Issue #92: GL.iNet creates the tailscale0 firewall zone without
+    # masquerading. LAN clients then enter the tunnel with their private address
+    # and most exit nodes drop that traffic. Newer firmware has its own switch
+    # for this (tailscale.settings.masq), older firmware gets it added here.
+    [ "$IS_GLINET" -eq 1 ] || return 0
+    [ "$USER_WANTS_NAT" != "${USER_WANTS_NAT#[y]}" ] || return 0
+    if [ "$SKIP_CONFIG" -eq 1 ]; then
+        log "INFO" "To enable NAT for LAN clients, run these commands:"
+        if grep -qs 'tailscale\.settings\.masq' /usr/bin/gl_tailscale "$TS_FIREWALL_SCRIPT"; then
+            echo "   uci set tailscale.settings.masq=1"
+            echo "   uci commit tailscale"
+            echo "   /usr/bin/gl_tailscale restart"
+        else
+            echo "   uci set firewall.tailscale0.masq=1"
+            echo "   uci commit firewall"
+            echo "   /etc/init.d/firewall reload"
+        fi
+        echo ""
+        return 0
+    fi
+    if ! grep -qs 'tailscale\.settings\.masq' /usr/bin/gl_tailscale "$TS_FIREWALL_SCRIPT"; then
+        if ! grep -qs '^    uci commit firewall$' "$TS_FIREWALL_SCRIPT"; then
+            log "ERROR" "Could not enable NAT for LAN clients: $TS_FIREWALL_SCRIPT is missing or has an unknown layout"
+            return 0
+        fi
+        # The zone is deleted and created again when tailscale is toggled in the
+        # web UI, so the option has to be applied by this script every time
+        sed -i '/^    uci commit firewall$/i\
+    # Added by update-tailscale.sh\
+    masq=$(uci -q get tailscale.settings.masq)\
+    if [ "$enabled" = "1" ] \&\& [ "${masq:-0}" != "$(uci -q get firewall.$TS_ZONE.masq || echo 0)" ]; then\
+        uci set firewall.$TS_ZONE.masq="${masq:-0}"\
+        let need_reload+=1\
+    fi\
+' "$TS_FIREWALL_SCRIPT"
+    fi
+    if [ "$(uci -q get tailscale.settings.masq)" != "1" ]; then
+        uci set tailscale.settings.masq=1
+        # Remember who enabled it, so --restore only reverts our own change
+        uci set tailscale.settings.masq_by_updater=1
+        uci commit tailscale
+    fi
+    log "SUCCESS" "NAT for LAN clients enabled"
+    return 0
+}
+
+restore_glinet_scripts() {
+    # Reverts fix_init_cleanup and enable_exit_node_nat
+    if grep -qs 'pidof tailscaled .*tailscaled --cleanup' "$TS_INIT_SCRIPT" && [ -f "/rom$TS_INIT_SCRIPT" ]; then
+        cp "/rom$TS_INIT_SCRIPT" "$TS_INIT_SCRIPT"
+        log "SUCCESS" "Restored the Tailscale init script"
+    fi
+    if grep -qs 'Added by update-tailscale.sh' "$TS_FIREWALL_SCRIPT" && [ -f "/rom$TS_FIREWALL_SCRIPT" ]; then
+        cp "/rom$TS_FIREWALL_SCRIPT" "$TS_FIREWALL_SCRIPT"
+        log "SUCCESS" "Restored the Tailscale firewall script"
+    fi
+    if [ "$(uci -q get tailscale.settings.masq_by_updater)" = "1" ]; then
+        uci -q delete tailscale.settings.masq
+        uci -q delete tailscale.settings.masq_by_updater
+        uci commit tailscale
+        if uci -q get firewall.tailscale0.masq >/dev/null; then
+            uci -q delete firewall.tailscale0.masq
+            uci commit firewall
+            /etc/init.d/firewall reload 2>/dev/null
+        fi
+        log "SUCCESS" "NAT for LAN clients disabled"
+    fi
+    return 0
 }
 
 # ==============================================================================
@@ -780,7 +864,7 @@ restart_tailscale() {
 
 start_tailscale() {
     local rc
-    log "INFO" "Starting tailscale"
+    log "INFO" "Starting Tailscale"
     # Only on GL.iNet routers, use gl_tailscale to start
     if [ -f "/usr/bin/gl_tailscale" ]; then
         /usr/bin/gl_tailscale restart 2>/dev/null
@@ -802,7 +886,7 @@ start_tailscale() {
         # strip all whitespace, then look for "enable":true
         if [ ! -f "$GLKVM_CONFIG_FILE" ] ||
             ! tr -d ' \t\r\n' <"$GLKVM_CONFIG_FILE" | grep -q '"enable":true'; then
-            log "WARNING" "Tailscale is disabled in the KVM web UI. The daemon starts once you enable it there."
+            log "WARNING" "Tailscale is turned off in the KVM web UI. It starts once you turn it on there."
         fi
         return
     else
@@ -814,7 +898,7 @@ start_tailscale() {
 
 stop_tailscale() {
     local rc
-    log "INFO" "Stopping tailscale"
+    log "INFO" "Stopping Tailscale"
     # Only on GL.iNet routers, use gl_tailscale to stop
     if [ -f "/usr/bin/gl_tailscale" ]; then
         /usr/bin/gl_tailscale stop 2>/dev/null
@@ -846,17 +930,18 @@ stop_tailscale() {
 invoke_help() {
     printf "\033[1mUsage:\033[0m \033[92m./update-tailscale.sh\033[0m [\033[93mOPTIONS\033[0m]\n"
     printf "\033[1mOptions:\033[0m\n"
-    printf "  \033[93m--ignore-free-space\033[0m  \033[97mIgnore free space check\033[0m\n"
+    printf "  \033[93m--ignore-free-space\033[0m  \033[97mSkip the free space check\033[0m\n"
     printf "  \033[93m--force\033[0m              \033[97mDo not ask for confirmation\033[0m\n"
-    printf "  \033[93m--force-upgrade\033[0m      \033[97mForce upgrade even if already up to date\033[0m\n"
-    printf "  \033[93m--restore\033[0m            \033[97mRestore tailscale to factory default\033[0m\n"
+    printf "  \033[93m--force-upgrade\033[0m      \033[97mReinstall even if you have the latest version\033[0m\n"
+    printf "  \033[93m--restore\033[0m            \033[97mGo back to the firmware's own Tailscale version\033[0m\n"
     printf "  \033[93m--no-upx\033[0m             \033[97mInstall the uncompressed tiny build (more flash, less RAM)\033[0m\n"
-    printf "  \033[93m--no-download\033[0m        \033[97mUse /tmp/tailscale.tar.gz instead of downloading (only with --no-tiny)\033[0m\n"
-    printf "  \033[93m--no-tiny\033[0m            \033[97mInstall the official full tailscale package from pkgs.tailscale.com\033[0m\n"
-    printf "  \033[93m--select-release\033[0m     \033[97mSelect a specific release version\033[0m\n"
-    printf "  \033[93m--ssh\033[0m                \033[97mEnable Tailscale SSH support automatically\033[0m\n"
-    printf "  \033[93m--skip-config\033[0m        \033[97mSkip automatic configuration and show manual steps instead\033[0m\n"
-    printf "  \033[93m--testing\033[0m            \033[97mUse testing/prerelease versions from testing branch\033[0m\n"
+    printf "  \033[93m--no-download\033[0m        \033[97mUse /tmp/tailscale.tar.gz, do not download (only with --no-tiny)\033[0m\n"
+    printf "  \033[93m--no-tiny\033[0m            \033[97mInstall the full official package from pkgs.tailscale.com\033[0m\n"
+    printf "  \033[93m--select-release\033[0m     \033[97mChoose which release to install\033[0m\n"
+    printf "  \033[93m--ssh\033[0m                \033[97mEnable Tailscale SSH\033[0m\n"
+    printf "  \033[93m--exit-node-nat\033[0m      \033[97mGive LAN clients internet access through an exit node (NAT)\033[0m\n"
+    printf "  \033[93m--skip-config\033[0m        \033[97mLeave the GL.iNet scripts unchanged and show manual steps\033[0m\n"
+    printf "  \033[93m--testing\033[0m            \033[97mUse prerelease versions from the testing branch\033[0m\n"
     printf "  \033[93m--log\033[0m                \033[97mShow timestamps in log messages\033[0m\n"
     printf "  \033[93m--help\033[0m               \033[97mShow this help\033[0m\n"
 }
@@ -869,15 +954,9 @@ invoke_intro() {
     echo ""
     echo "============================================================"
     echo ""
-    printf " \033[1;31mSECURITY WARNING: GL.iNet devices may be compromised!\033[0m\n"
-    printf " \033[1;31mCheck your device: https://gl-i.net/security/csa-2026-01/\033[0m\n"
-    printf " \033[31m— Admon (maintainer of this script)\033[0m\n"
-    echo ""
-    echo "============================================================"
-    echo ""
     printf " \033[36mTired of using SSH and manual scripts to manage Tailscale?\033[0m\n"
-    printf " \033[36mTry the new Tailscale Web UI for GL routers by @remotetohome.io\033[0m\n"
-    printf " \033[36mCheck https://link.admon.me/tailscale-ui\033[0m\n"
+    printf " \033[36mTry the new Tailscale web UI for GL routers by @remotetohome.io\033[0m\n"
+    printf " \033[36mSee https://link.admon.me/tailscale-ui\033[0m\n"
     echo ""
     echo "============================================================"
     echo ""
@@ -891,7 +970,7 @@ invoke_intro() {
 }
 
 collect_user_preferences() {
-    log "INFO" "Collecting user preferences before starting the update process"
+    log "INFO" "Checking your settings before the update starts"
     echo ""
 
     # The full binaries are no longer UPX compressed on the device
@@ -907,17 +986,17 @@ collect_user_preferences() {
     if [ "$IS_GLINET" -eq 1 ] && [ -f "/usr/bin/gl_tailscale" ]; then
         if [ "$ENABLE_SSH" -eq 1 ]; then
             USER_WANTS_SSH="y"
-            log "INFO" "--ssh flag is used. Tailscale SSH will be enabled"
+            log "INFO" "Enabling Tailscale SSH because of --ssh"
         elif [ "$FORCE" -eq 1 ]; then
             USER_WANTS_SSH="n"
-            log "INFO" "--force flag is used. Tailscale SSH will be skipped"
+            log "INFO" "Skipping Tailscale SSH because of --force"
         else
             echo "┌────────────────────────────────────────────────────────────────────────────────┐"
             echo "| Tailscale SSH                                                                  |"
-            echo "| This enables SSH access to your router through Tailscale.                      |"
-            echo "| You can then SSH to your router using the Tailscale web interface.             |"
-            echo "| See https://tailscale.com/kb/1193/tailscale-ssh/ for more information.         |"
-            echo "| This setting can be changed later via UCI config.                              |"
+            echo "| Lets you connect to your router with SSH over Tailscale,                       |"
+            echo "| for example from the Tailscale web interface.                                  |"
+            echo "| More information: https://tailscale.com/kb/1193/tailscale-ssh/                 |"
+            echo "| You can change this later in the UCI config.                                   |"
             echo "└────────────────────────────────────────────────────────────────────────────────┘"
             printf "> \033[36mDo you want to enable Tailscale SSH?\033[0m (y/N) "
             read -r USER_WANTS_SSH
@@ -926,22 +1005,28 @@ collect_user_preferences() {
         fi
     fi
 
-    # Ask about persistence (only for GL.iNet routers)
-    if [ "$IS_GLINET" -eq 1 ]; then
-        if [ "$FORCE" -eq 1 ]; then
-            USER_WANTS_PERSISTENCE="y"
-            log "INFO" "--force flag is used. Installation will be made permanent"
+    # Ask about NAT for LAN clients (only for GL.iNet routers)
+    if [ "$IS_GLINET" -eq 1 ] && [ -f "/usr/bin/gl_tailscale" ]; then
+        if [ "$(uci -q get tailscale.settings.masq)" = "1" ]; then
+            # Keep it, a firmware upgrade may have reverted the firewall script
+            USER_WANTS_NAT="y"
+            log "INFO" "NAT for LAN clients is already on and stays on"
+        elif [ "$ENABLE_NAT" -eq 1 ]; then
+            USER_WANTS_NAT="y"
+            log "INFO" "Enabling NAT for LAN clients because of --exit-node-nat"
+        elif [ "$FORCE" -eq 1 ]; then
+            USER_WANTS_NAT="n"
+            log "INFO" "Skipping NAT for LAN clients because of --force"
         else
             echo "┌────────────────────────────────────────────────────────────────────────────────┐"
-            echo "| Make Installation Permanent                                                    |"
-            echo "| This will make your tailscale installation persistent over firmware upgrades.  |"
-            echo "| Please note that this is not officially supported by GL.iNet.                  |"
-            echo "| It could lead to issues, even if not likely. Just keep that in mind.           |"
-            echo "| In worst case, you might need to remove the config from /etc/sysupgrade.conf   |"
+            echo "| NAT for LAN Clients (Exit Node)                                                |"
+            echo "| Say yes if your LAN clients lose internet access when you select an exit node. |"
+            echo "| Other Tailscale devices then see this router's address for all LAN clients.    |"
+            echo "| You do not need this if you do not use an exit node.                           |"
             echo "└────────────────────────────────────────────────────────────────────────────────┘"
-            printf "> \033[36mDo you want to make the installation permanent?\033[0m (y/N) "
-            read -r USER_WANTS_PERSISTENCE
-            USER_WANTS_PERSISTENCE=$(echo "$USER_WANTS_PERSISTENCE" | tr 'ABCDEFGHIJKLMNOPQRSTUVWXYZ' 'abcdefghijklmnopqrstuvwxyz')
+            printf "> \033[36mDo you want to enable NAT for LAN clients?\033[0m (y/N) "
+            read -r USER_WANTS_NAT
+            USER_WANTS_NAT=$(echo "$USER_WANTS_NAT" | tr 'ABCDEFGHIJKLMNOPQRSTUVWXYZ' 'abcdefghijklmnopqrstuvwxyz')
             echo ""
         fi
     fi
@@ -954,28 +1039,28 @@ collect_user_preferences() {
         read -r answer
         answer_lower=$(echo "$answer" | tr 'ABCDEFGHIJKLMNOPQRSTUVWXYZ' 'abcdefghijklmnopqrstuvwxyz')
         if [ "$answer_lower" != "${answer_lower#[y]}" ]; then
-            log "INFO" "Starting update process..."
+            log "INFO" "Starting the update"
             echo ""
         else
             log "SUCCESS" "Ok, see you next time!"
             exit 0
         fi
     else
-        log "WARNING" "--force flag is used. Continuing without final confirmation"
+        log "WARNING" "Continuing without confirmation because of --force"
         echo ""
     fi
 }
 
 choose_release_label() {
-    log "INFO" "Fetching available release labels..."
+    log "INFO" "Getting the list of releases"
     available_labels=$(http_get "https://api.github.com/repos/admonstrator/glinet-tailscale-updater/releases" | grep '"tag_name"' | sed 's/.*": "\([^"]*\)".*/\1/')
     
     if [ -z "$available_labels" ]; then
-        log "ERROR" "Could not retrieve release labels. Please check your internet connection."
+        log "ERROR" "Could not get the list of releases. Check your internet connection."
         exit 1
     fi
 
-    log "INFO" "Available release labels:"
+    log "INFO" "Available releases:"
     
     # Display labels with numbered options
     i=1
@@ -984,23 +1069,23 @@ choose_release_label() {
         i=$((i + 1))
     done
 
-    printf "\033[93m Select a release by entering the corresponding number: \033[0m"
+    printf "\033[93m Enter the number of the release you want: \033[0m"
     read -r label_choice
     selected_label=$(echo "$available_labels" | sed -n "${label_choice}p")
     
     if [ -z "$selected_label" ]; then
-        log "ERROR" "Invalid choice. Exiting..."
+        log "ERROR" "Invalid choice. Exiting"
         exit 1
     else
-        log "INFO" "You selected release label: $selected_label"
+        log "INFO" "You chose $selected_label"
         TAILSCALE_TINY_URL="https://github.com/admonstrator/glinet-tailscale-updater/releases/download/$selected_label"
-        log "WARNING" "Downgrading is not officially supported by Tailscale!"
-        log "WARNING" "It could lead to issues and unexpected behavior!"
+        log "WARNING" "Tailscale does not officially support downgrades."
+        log "WARNING" "A downgrade can cause problems."
         log "WARNING" "Do you want to continue? (y/N)"
         read -r answer
         answer_lower=$(echo "$answer" | tr 'ABCDEFGHIJKLMNOPQRSTUVWXYZ' 'abcdefghijklmnopqrstuvwxyz')
         if [ "$answer_lower" != "${answer_lower#[y]}" ]; then
-            log "INFO" "Ok, continuing ..."
+            log "INFO" "OK, continuing"
         else
             log "ERROR" "Ok, see you next time!"
             exit 0
@@ -1023,7 +1108,7 @@ invoke_update() {
     local update_url="$UPDATE_URL"
     if [ "$TESTING" -eq 1 ]; then
         update_url="https://raw.githubusercontent.com/admonstrator/glinet-tailscale-updater/testing/update-tailscale.sh"
-        log "INFO" "Testing mode: Using testing branch for script updates"
+        log "INFO" "Testing mode: getting script updates from the testing branch"
     fi
     # Download once and take the version from the very file that gets
     # installed, so the check and the install can never see different files
@@ -1034,15 +1119,15 @@ invoke_update() {
     fi
     SCRIPT_VERSION_NEW=$(grep -o 'SCRIPT_VERSION="[0-9]\{4\}\.[0-9]\{2\}\.[0-9]\{2\}\.[0-9]\{2\}"' "$new_script" | head -n 1 | cut -d '"' -f 2)
     if [ -z "$SCRIPT_VERSION_NEW" ]; then
-        log "WARNING" "The downloaded update does not look like this script. Continuing with the current version"
+        log "WARNING" "The downloaded file does not look like this script. Continuing with the current version"
         rm -f "$new_script"
         return 0
     fi
     if [ "$SCRIPT_VERSION_NEW" != "$SCRIPT_VERSION" ]; then
-        log "WARNING" "A new version of the script is available: $SCRIPT_VERSION_NEW"
-        log "INFO" "Updating the script ..."
+        log "WARNING" "There is a new version of this script: $SCRIPT_VERSION_NEW"
+        log "INFO" "Updating the script"
         if ! is_valid_script "$new_script"; then
-            log "ERROR" "The downloaded script is incomplete or damaged. Continuing with the current one"
+            log "ERROR" "The downloaded script is incomplete or damaged. Continuing with the current version"
             rm -f "$new_script"
             return 0
         fi
@@ -1058,7 +1143,7 @@ invoke_update() {
             return 0
         fi
         rm -f "$new_script"
-        log "INFO" "The script has been updated. It will now restart ..."
+        log "INFO" "The script is updated and will now restart"
         sleep 3
         exec "$SCRIPT_PATH" "$@"
     else
@@ -1068,12 +1153,12 @@ invoke_update() {
 }
 
 invoke_outro() {
-    log "SUCCESS" "Script finished successfully. The current tailscale version (software, daemon) is:"
+    log "SUCCESS" "Done. Installed Tailscale version (client, daemon):"
     "$(tailscale_bin tailscale)" version
     "$(tailscale_bin tailscaled)" --version
     echo ""
     echo ""
-    echo "If you like this script, please consider supporting the project:"
+    echo "If you like this script, you can support the project:"
     echo "  - GitHub: github.com/sponsors/admonstrator"
     echo "  - Ko-fi: ko-fi.com/admon"
     echo "  - Buy Me a Coffee: buymeacoffee.com/admon"
@@ -1081,15 +1166,19 @@ invoke_outro() {
     # Show a warning that SSH will disconnect if you are conected via Tailscale SSH
     # Continue to enable Tailscale SSH if requested
     if [ "$USER_WANTS_SSH" != "${USER_WANTS_SSH#[y]}" ]; then
-        log "INFO" "Enabling Tailscale SSH support as requested"
-        log "WARNING" "If you are connected to your router via Tailscale SSH, you will be disconnected now."
+        log "INFO" "Enabling Tailscale SSH"
+        log "WARNING" "If you are connected to your router through Tailscale SSH, you will lose the connection now."
         "$(tailscale_bin tailscale)" set --ssh --accept-risk=lose-ssh
-        log "SUCCESS" "Tailscale SSH support enabled."
+        log "SUCCESS" "Tailscale SSH is on."
+    fi
+
+    if [ "$RESTORE" -eq 0 ]; then
+        log "WARNING" "This installation survives reboots, but not firmware upgrades. Run this script again after you upgrade the firmware."
     fi
 
     # On GL.iNet KVM devices tailscale is controlled from the kvmd web UI
     if [ "${IS_GLKVM:-0}" -eq 1 ]; then
-        log "INFO" "Tailscale on this device is enabled, disabled and logged in through the KVM web UI"
+        log "INFO" "Use the KVM web UI to turn Tailscale on or off and to log in"
     fi
 
     # Check if Tailscale is enabled in GL.iNet GUI
@@ -1098,8 +1187,8 @@ invoke_outro() {
         if [ "$TAILSCALE_ENABLED" = "0" ]; then
             echo ""
             echo ""
-            log "WARNING" "Tailscale is not enabled in GL.iNet GUI"
-            log "WARNING" "Make sure to enable it after the update"
+            log "WARNING" "Tailscale is turned off in the GL.iNet web UI"
+            log "WARNING" "Turn it on there to use it"
             log "INFO" "See https://glinet.admon.me/tse for instructions"
         fi
     fi
@@ -1109,24 +1198,24 @@ restore() {
     # restore runs before preflight_check, so detect the platform here
     detect_platform
     if [ "$IS_GLKVM" -eq 1 ]; then
-        log "ERROR" "Restore is not available on GL.iNet KVM devices: the firmware ships no /rom copy of the binaries"
-        log "INFO" "Use --select-release to install a specific tailscale version instead."
+        log "ERROR" "--restore does not work on GL.iNet KVM devices, because their firmware has no copy of the binaries in /rom"
+        log "INFO" "Use --select-release to install a specific Tailscale version instead."
         exit 1
     fi
     if [ ! -f "/rom/usr/sbin/tailscale" ] || [ ! -f "/rom/usr/sbin/tailscaled" ]; then
-        log "ERROR" "Cannot restore to factory default!"
-        log "ERROR" "tailscale binaries (tailscale, tailscaled) not found in /rom."
-        log "ERROR" "This happens if you are not using GL.iNet firmware or running the script on a non-GL.iNet device."
-        log "ERROR" "You might need to use --force --select-release to install a specific version."
+        log "ERROR" "Could not restore the firmware's own Tailscale version."
+        log "ERROR" "The binaries (tailscale, tailscaled) are not in /rom."
+        log "ERROR" "This happens on devices without GL.iNet firmware."
+        log "ERROR" "You can try --force --select-release to install a specific version."
         exit 1
     fi
-    printf "\033[31mWARNING: This will restore the tailscale binary to factory default!\033[0m\n"
-    printf "\033[31mDowngrading tailscale is not officially supported. It could lead to issues.\033[0m\n"
+    printf "\033[31mWARNING: This brings back the Tailscale version that came with the firmware.\033[0m\n"
+    printf "\033[31mTailscale does not officially support downgrades. This can cause problems.\033[0m\n"
     printf "\033[93m┌──────────────────────────────────────────────────┐\033[0m\n"
     printf "\033[93m| Are you sure you want to continue? (y/N)         |\033[0m\n"
     printf "\033[93m└──────────────────────────────────────────────────┘\033[0m\n"
     if [ "$FORCE" -eq 1 ]; then
-        log "WARNING" "--force flag is used. Continuing"
+        log "WARNING" "Continuing because of --force"
         answer_restore="y"
     else
         read -r answer_restore
@@ -1141,32 +1230,28 @@ restore() {
         if [ -f "/usr/sbin/tailscaled" ]; then
             rm /usr/sbin/tailscaled
         fi
-        log "INFO" "Restoring tailscale binary from rom"
+        log "INFO" "Restoring the tailscale binary from /rom"
         if [ -f "/rom/usr/sbin/tailscale" ]; then
             cp /rom/usr/sbin/tailscale /usr/sbin/tailscale
-            log "SUCCESS" "tailscale binary restored"
+            log "SUCCESS" "Restored the tailscale binary"
         fi
-        log "INFO" "Restoring tailscaled binary from rom"
+        log "INFO" "Restoring the tailscaled binary from /rom"
         if [ -f "/rom/usr/sbin/tailscaled" ]; then
             cp /rom/usr/sbin/tailscaled /usr/sbin/tailscaled
-            log "SUCCESS" "tailscaled binary restored"
+            log "SUCCESS" "Restored the tailscaled binary"
         fi
         if [ -f "/rom/usr/bin/gl_tailscale" ]; then
             rm /usr/bin/gl_tailscale
             cp /rom/usr/bin/gl_tailscale /usr/bin/gl_tailscale
-            log "SUCCESS" "gl_tailscale script restored"
+            log "SUCCESS" "Restored the gl_tailscale script"
         else
-            log "WARNING" "gl_tailscale script not found in /rom"
+            log "WARNING" "No gl_tailscale script found in /rom"
         fi
-        # Remove from /etc/sysupgrade.conf
-        log "INFO" "Removing entries from /etc/sysupgrade.conf"
-        sed -i '/\/usr\/sbin\/tailscale/d' /etc/sysupgrade.conf
-        sed -i '/\/usr\/sbin\/tailscaled/d' /etc/sysupgrade.conf
-        sed -i '/\/etc\/config\/tailscale/d' /etc/sysupgrade.conf
-        sed -i '/\/root\/tailscale_config_backup\//d' /etc/sysupgrade.conf
-        log "SUCCESS" "Tailscale restored to factory default."
-        log "WARNING" "Restarting tailscale might or might not work"
-        log "WARNING" "You might need to re-authenticate your device"
+        restore_glinet_scripts
+        cleanup_sysupgrade_conf
+        log "SUCCESS" "The Tailscale version that came with the firmware is back."
+        log "WARNING" "Tailscale may not start after this"
+        log "WARNING" "You may have to log in again"
         start_tailscale
         invoke_outro
     else
@@ -1219,6 +1304,9 @@ parse_arguments() {
         --ssh)
             ENABLE_SSH=1
             ;;
+        --exit-node-nat)
+            ENABLE_NAT=1
+            ;;
         --skip-config)
             SKIP_CONFIG=1
             ;;
@@ -1242,7 +1330,7 @@ main() {
 
     # Set URLs based on --testing flag
     if [ "$TESTING" -eq 1 ]; then
-        log "INFO" "Testing mode enabled: Using prerelease versions"
+        log "INFO" "Testing mode: using prerelease versions"
         TAILSCALE_TINY_URL="https://github.com/Admonstrator/glinet-tailscale-updater/releases/download/prerelease/"
         UPDATE_URL="https://raw.githubusercontent.com/Admonstrator/glinet-tailscale-updater/testing/update-tailscale.sh"
     fi
@@ -1262,10 +1350,9 @@ main() {
     # Show warning if ignore-free-space is used
     if [ "$IGNORE_FREE_SPACE" -eq 1 ]; then
         printf "\033[31m┌────────────────────────────────────────────────────────────────────────┐\033[0m\n"
-        printf "\033[31m│ WARNING: --ignore-free-space flag is used. This might potentially harm │\033[0m\n"
-        printf "\033[31m│ your router. Use it at your own risk.                                  │\033[0m\n"
-        printf "\033[31m│ You might need to reset your router to factory settings if something   │\033[0m\n"
-        printf "\033[31m│ goes wrong.                                                            │\033[0m\n"
+        printf "\033[31m│ WARNING: You are using --ignore-free-space. This can harm your router. │\033[0m\n"
+        printf "\033[31m│ Use it at your own risk. If something goes wrong, you may have to      │\033[0m\n"
+        printf "\033[31m│ reset your router to factory settings.                                 │\033[0m\n"
         printf "\033[31m└────────────────────────────────────────────────────────────────────────┘\033[0m\n"
         echo ""
     fi
@@ -1279,8 +1366,10 @@ main() {
         backup || exit 1
         install_tailscale
         invoke_modify_script
+        fix_init_cleanup
+        enable_exit_node_nat
         restart_tailscale
-        upgrade_persistance
+        cleanup_sysupgrade_conf
         invoke_outro
         exit 0
     else
@@ -1292,8 +1381,10 @@ main() {
         fi
         install_tiny_tailscale
         invoke_modify_script
+        fix_init_cleanup
+        enable_exit_node_nat
         restart_tailscale
-        upgrade_persistance
+        cleanup_sysupgrade_conf
         invoke_outro
         exit 0
     fi
